@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 class BotHandlers:
     """Обработчики команд и сообщений бота."""
-    
+
     def __init__(
         self,
         session_manager,
@@ -26,7 +26,7 @@ class BotHandlers:
     ):
         """
         Инициализирует обработчики.
-        
+
         Args:
             session_manager: Менеджер сессий
             context_retriever: Получатель контекста
@@ -39,20 +39,20 @@ class BotHandlers:
         self.response_generator = response_generator
         self.user_db = user_db
         self.vector_db = vector_db
-        
+
         logger.info("BotHandlers инициализированы")
-    
+
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик команды /start"""
         user_id = update.effective_user.id
         user_name = update.effective_user.first_name
-        
+
         # Создаем/обновляем пользователя в БД
         self.user_db.create_or_update_user(user_id, name=user_name)
-        
+
         # Создаем сессию
         session = self.session_manager.get_or_create_session(user_id)
-        
+
         welcome_message = """👋 Привет! Я AI ассистент с доступом к базе знаний.
 
 Я могу ответить на ваши вопросы, используя информацию из внутренних документов.
@@ -67,9 +67,9 @@ class BotHandlers:
 Пример вопроса: "Какая корпоративная культура в компании?"
 """
         await update.message.reply_text(welcome_message)
-        
+
         logger.info(f"Пользователь {user_id} ({user_name}) начал работу с ботом")
-    
+
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик команды /help"""
         help_message = """📖 Справка по использованию бота:
@@ -94,7 +94,7 @@ class BotHandlers:
 ❗ Важно: Я отвечаю только на основе информации из базы знаний. Если нужной информации нет, я честно об этом сообщу.
 """
         await update.message.reply_text(help_message)
-    
+
     async def _authorized(self, update):
         if (update.effective_chat.type == "private" and
                 str(update.effective_user.id) == os.getenv("ADMIN_TELEGRAM_ID")):
@@ -115,13 +115,13 @@ class BotHandlers:
             if not await self._authorized(update):
                 return
             vector_stats = self.vector_db.get_stats()
-            
+
             # Статистика пользователей
             user_count = self.user_db.get_user_count()
-            
+
             # Статистика сессий
             active_sessions = self.session_manager.get_active_session_count()
-            
+
             stats_message = f"""📊 Статистика:
 
 📚 База знаний:
@@ -135,30 +135,30 @@ class BotHandlers:
 {metrics.summary()}
 """
             await update.message.reply_text(stats_message)
-        
+
         except Exception as e:
             logger.error(f"Ошибка получения статистики: {e}")
             await update.message.reply_text("Ошибка получения статистики")
-    
+
     async def clear_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик команды /clear - очистка истории диалога"""
         user_id = update.effective_user.id
-        
+
         session = self.session_manager.get_session(user_id)
         if session:
             session.clear_conversation_history()
             await update.message.reply_text("✅ История диалога очищена!")
         else:
             await update.message.reply_text("ℹ️ История диалога пуста.")
-        
+
         logger.info(f"Пользователь {user_id} очистил историю")
-    
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик текстовых сообщений (вопросов пользователя)"""
         user_id = update.effective_user.id
         user_name = update.effective_user.first_name
         user_query = update.message.text
-        
+
         start = time.monotonic()
         metrics.tokens.set(None)
         status, error = "error", ""
@@ -168,49 +168,82 @@ class BotHandlers:
             # Обновляем пользователя в БД
             self.user_db.create_or_update_user(user_id, name=user_name)
             self.user_db.increment_message_count(user_id)
-            
+
             # Получаем или создаем сессию
             session = self.session_manager.get_or_create_session(user_id)
-            
+
             # Добавляем запрос пользователя в историю
             session.add_message("user", user_query)
-            
+
             # 1. Получаем релевантный контекст из векторной БД
             logger.info("Поиск контекста")
             documents = self.context_retriever.retrieve(user_query)
-            
+
             logger.info(f"Найдено документов: {len(documents)}")
-            
+
             # 2. Получаем историю диалога
             conversation_history = session.get_conversation_history(
                 max_messages=10,
                 include_timestamps=False
             )
-            
+
             # 3. Генерируем ответ
             answer = self.response_generator.generate(
                 query=user_query,
                 context_documents=documents,
                 conversation_history=conversation_history[:-1] if conversation_history else None
             )
-            
-            # 4. Добавляем ответ в историю
+
+                        # 4. Извлекаем служебную строку источников
+            sources = []
+            used_documents = []
+
+            lines = answer.strip().splitlines()
+
+            if lines and lines[-1].strip().startswith("SOURCES:"):
+                source_line = lines.pop().strip()
+                source_ids = source_line.split(":", 1)[1].strip()
+
+                if source_ids.upper() != "NONE":
+                    for item in source_ids.split(","):
+                        item = item.strip()
+
+                        if item.isascii() and item.isdigit() and len(item) <= 6:
+                            index = int(item) - 1
+
+                            if 0 <= index < len(documents):
+                                used_documents.append(documents[index])
+
+            # Удаляем служебные строки из ответа
+            answer = "\n".join(
+                line for line in lines
+                if not line.strip().startswith("SOURCES:")
+            ).strip()
+
+            if not answer:
+                raise ValueError("Получен пустой ответ модели")
+
+            # Получаем только выбранные источники
+            if used_documents:
+                sources = list(dict.fromkeys(
+                    self.context_retriever.get_sources(used_documents)
+                ))
+
+            # Сохраняем очищенный ответ в истории диалога
             session.add_message("assistant", answer)
-            
-            # 5. Форматируем ответ с источниками
-            sources = self.context_retriever.get_sources(documents)
-            
+
+            # 5. Форматируем ответ для пользователя
             if sources:
-                sources_text = "\n\n📚 Источники:\n" + "\n".join([
+                sources_text = "\n\n📚 Источники:\n" + "\n".join(
                     f"• {src}" for src in sources
-                ])
+                )
                 full_response = answer + sources_text
             else:
                 full_response = answer
-            
+
             # 6. Отправляем ответ
             await update.message.reply_text(full_response)
-            
+
             status = "sent"
         except Exception as e:
             error = type(e).__name__
